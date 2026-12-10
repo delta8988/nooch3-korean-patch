@@ -1,0 +1,13 @@
+__pycache__/
+*.py[cod]
+build/
+dist/
+*.spec
+*.hdi
+*.fdi
+*.d88
+*.nhd
+*.bmp
+patch_bundle*.zip
+.DS_Store
+Thumbs.db
