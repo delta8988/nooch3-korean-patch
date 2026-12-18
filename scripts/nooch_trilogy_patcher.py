@@ -39,7 +39,7 @@ if hasattr(sys.stderr, "reconfigure"):
     except Exception:
         pass
 
-def _detect_bundle_target() -> int | None:
+def _detect_bundle_meta() -> tuple[int | None, str]:
     try:
         zp = resource_path("patch_bundle.zip")
         if zp.exists():
@@ -47,22 +47,26 @@ def _detect_bundle_target() -> int | None:
                 meta_name = "meta.json" if "meta.json" in zf.namelist() else "dos_template/meta.json"
                 meta = json.loads(zf.read(meta_name).decode("utf-8"))
                 tg = meta.get("target_game")
-                if tg in (1, 2, 3):
-                    return int(tg)
+                ver = str(meta.get("version") or "1.1")
+                if not ver.startswith("v"):
+                    ver = "v" + ver
+                return (int(tg) if tg in (1, 2, 3) else None), ver
     except Exception:
         pass
-    return None
+    return None, "v1.1"
 
 
-APP_VERSION = "v1.0"
+APP_VERSION = "v1.1"
 TARGET_GAME: int | None = None  # 지연 로드 (번들 경로 확인 후 결정)
+_META_LOADED = False
 
 
 def get_app_info() -> tuple[int | None, str, str]:
     """(target_game, app_title, target_label) 반환."""
-    global TARGET_GAME
-    if TARGET_GAME is None:
-        TARGET_GAME = _detect_bundle_target()
+    global TARGET_GAME, APP_VERSION, _META_LOADED
+    if not _META_LOADED:
+        TARGET_GAME, APP_VERSION = _detect_bundle_meta()
+        _META_LOADED = True
     if TARGET_GAME in (1, 2, 3):
         return TARGET_GAME, f"Nooch {TARGET_GAME} 한글패처 {APP_VERSION}", f"Nooch {TARGET_GAME}"
     return None, f"Nooch 1·2·3 통합 한글패처 {APP_VERSION}", "Nooch 1·2·3"
@@ -79,10 +83,10 @@ import nooch_extra_translations
 import nooch_patcher
 import pc98_korean
 
-FLOPPY_EXTS = {".fdi", ".d88", ".d98", ".hdm"}
+FLOPPY_EXTS = {".fdi", ".d88", ".d98", ".hdm", ".xdf", ".flp", ".img", ".nfd", ".dup", ".2hd"}
 HDD_EXTS = {".hdi", ".nhd"}
 ARCHIVE_EXTS = {".zip"}
-BOOT_KERNEL = {"IO.SYS", "MSDOS.SYS", "IPL.SYS", "BNBEE.SYS", "COMMAND.COM", "HIMEM.SYS"}
+BOOT_KERNEL = {"IO.SYS", "MSDOS.SYS", "IPL.SYS", "BNBEE.SYS", "COMMAND.COM", "HIMEM.SYS", "KERNEL.SYS", "HIMEMX.EXE"}
 
 
 def resource_path(rel: str) -> Path:
@@ -189,6 +193,8 @@ class PatchBundle:
         self._zf = zipfile.ZipFile(self.zip_path, "r")
         meta = json.loads(self._zf.read("meta.json").decode("utf-8"))
         self.target_game: int | None = meta.get("target_game")
+        ver = str(meta.get("version") or "1.1")
+        self.version: str = ver if ver.startswith("v") else "v" + ver
         self.krfont16: bytes = self._zf.read("KRFONT16.DAT")
         self._hash_cache: dict[int, dict] = {}
 
@@ -198,6 +204,28 @@ class PatchBundle:
                 self._zf.read(f"data/n{game_num}_hash.json").decode("utf-8")
             )
         return self._hash_cache[game_num]
+
+    def get_freedos98_template(self) -> build_hdi.UniversalTemplate:
+        """번들 내장 오픈소스 FreeDOS(98) 부트 템플릿 로드 (GPLv2, MS-DOS 파일 0B)."""
+        names = set(self._zf.namelist())
+        if "fd98/cyl0.bin" in names and "fd98/pbr.bin" in names and "fd98/KERNEL.SYS" in names:
+            cyl0 = self._zf.read("fd98/cyl0.bin")
+            pbr = self._zf.read("fd98/pbr.bin")
+            kernel = self._zf.read("fd98/KERNEL.SYS")
+            cmdcom = self._zf.read("fd98/COMMAND.COM")
+            himemx = self._zf.read("fd98/HIMEMX.EXE") if "fd98/HIMEMX.EXE" in names else None
+            return build_hdi.UniversalTemplate.from_freedos98(cyl0, pbr, kernel, cmdcom, himemx)
+        # 개발 환경 로컬 폴백
+        fd_dir = SCRIPT_DIR / "fd98_template"
+        if (fd_dir / "cyl0.bin").exists() and (fd_dir / "KERNEL.SYS").exists():
+            return build_hdi.UniversalTemplate.from_freedos98(
+                (fd_dir / "cyl0.bin").read_bytes(),
+                (fd_dir / "pbr.bin").read_bytes(),
+                (fd_dir / "KERNEL.SYS").read_bytes(),
+                (fd_dir / "COMMAND.COM").read_bytes(),
+                (fd_dir / "HIMEMX.EXE").read_bytes() if (fd_dir / "HIMEMX.EXE").exists() else None,
+            )
+        raise FileNotFoundError("FreeDOS(98) 부트 템플릿을 찾을 수 없습니다.")
 
 
 def _split_and_patch_text_stream_hashed(
@@ -213,9 +241,9 @@ def _split_and_patch_text_stream_hashed(
     if n == 0 or (not sec_buckets and not glob_buckets):
         return nooch_patcher._encode_cmd_segment(decoded_str, esc4_mode=esc4_mode), 0
 
-    # 이 파일에 실제로 등장하는 2글자 바이그램만 해시 캐싱 -> O(N) 고속 매칭
+    # 이 파일에 실제로 등장하는 2글자 바이그램(+1글자 단문자 키)만 해시 캐싱 -> O(N) 고속 매칭
     bigram_cands: dict[str, list[tuple[int, str, str]]] = {}
-    unique_bi = {decoded_str[k : k + 2] for k in range(n)}
+    unique_bi = {decoded_str[k : k + 2] for k in range(n)} | {decoded_str[k : k + 1] for k in range(n)}
     for bi in unique_bi:
         bk = _h2(bi)
         s_lst = sec_buckets.get(bk)
@@ -259,17 +287,59 @@ def _split_and_patch_text_stream_hashed(
                     matched_len = L
                     matched_kr = kr
                     break
+        if matched_kr is None:
+            cands1 = bigram_cands.get(decoded_str[i : i + 1])
+            if cands1:
+                for L, fh, kr in cands1:
+                    if L == 1 and _hfull(decoded_str[i : i + 1]) == fh:
+                        matched_len = 1
+                        matched_kr = kr
+                        break
         if matched_kr is not None:
             flush_cmd()
-            out.extend(
-                pc98_korean.encode_pc98_korean(
-                    matched_kr,
-                    var_token=var_token,
-                    var_placeholder=var_placeholder,
-                    keep_ascii=False,
+            jp_seg = decoded_str[i : i + matched_len]
+            if matched_len >= 5 and jp_seg.startswith("\r\n") and jp_seg.endswith("\r\n") and matched_kr.startswith("\r\n") and matched_kr.endswith("\r\n"):
+                out.extend(
+                    pc98_korean.encode_pc98_korean(
+                        matched_kr[:-2],
+                        var_token=var_token,
+                        var_placeholder=var_placeholder,
+                        keep_ascii=False,
+                    )
                 )
-            )
-            i += matched_len
+                i += matched_len - 2
+            elif matched_len >= 3 and jp_seg.startswith("\n") and jp_seg.endswith("\n") and matched_kr.startswith("\n") and matched_kr.endswith("\n"):
+                out.extend(
+                    pc98_korean.encode_pc98_korean(
+                        matched_kr[:-1],
+                        var_token=var_token,
+                        var_placeholder=var_placeholder,
+                        keep_ascii=False,
+                    )
+                )
+                i += matched_len - 1
+            elif matched_len >= 3 and jp_seg.startswith("{") and jp_seg.endswith("}") and matched_kr.startswith("{") and matched_kr.endswith("}"):
+                out.extend(
+                    b"{"
+                    + pc98_korean.encode_pc98_korean(
+                        matched_kr[1:-1],
+                        var_token=var_token,
+                        var_placeholder=var_placeholder,
+                        keep_ascii=False,
+                    )
+                    + b"}"
+                )
+                i += matched_len
+            else:
+                out.extend(
+                    pc98_korean.encode_pc98_korean(
+                        matched_kr,
+                        var_token=var_token,
+                        var_placeholder=var_placeholder,
+                        keep_ascii=False,
+                    )
+                )
+                i += matched_len
             patched += 1
         else:
             in_cmd_buf.append(decoded_str[i])
@@ -307,7 +377,8 @@ def _patch_n3_block_hashed(
             inner = blk[i + 2 : j]
             jp = nooch_patcher.decode_n3_text(inner, tm_words)
             h = _hfull(jp)
-            kr = sec_hashes.get(h) or glob_hashes.get(h)
+            hs = _hfull(jp.strip())
+            kr = sec_hashes.get(h) or glob_hashes.get(h) or sec_hashes.get(hs) or glob_hashes.get(hs)
             if kr is not None:
                 out += b"\xff(" + nooch_patcher.encode_n3_korean(kr) + b")"
                 patched += 1
@@ -321,77 +392,152 @@ def _patch_n3_block_hashed(
 
 
 # ---------------------------------------------------------------------------
-# 2. PC-98 디스크 이미지 파서 (.hdi, .nhd, .fdi, .hdm, .d88)
+# 2. PC-98 디스크 이미지 파서 (.hdi, .nhd, .fdi, .hdm, .xdf, .d88, .nfd)
 # ---------------------------------------------------------------------------
-def _find_pc98_fat_offset(buf: bytes, hs: int, ss: int, sp: int, hd: int) -> int:
-    """PC-98 NEC 파티션 테이블(32바이트 엔트리 × 16)에서 MS-DOS FAT 파티션 시작 오프셋 탐색."""
+_VALID_FAT_MIDS = {0x01, 0x04, 0x06, 0x10, 0x11, 0x20, 0x21, 0x22, 0x31}
+
+
+def _is_valid_fat_bpb(buf: bytes, off: int) -> bool:
+    if off < 0 or off + 64 > len(buf):
+        return False
+    if buf[off] not in (0xEB, 0xE9):
+        return False
+    bps = struct.unpack_from("<H", buf, off + 11)[0]
+    spc = buf[off + 13]
+    res = struct.unpack_from("<H", buf, off + 14)[0]
+    nf = buf[off + 16]
+    tot = struct.unpack_from("<H", buf, off + 19)[0] or struct.unpack_from("<I", buf, off + 32)[0]
+    spf = struct.unpack_from("<H", buf, off + 22)[0]
+    return bps in (256, 512, 1024, 2048) and spc in (1, 2, 4, 8, 16, 32, 64) and res >= 1 and nf in (1, 2) and spf > 0 and tot > 0
+
+
+def _find_pc98_fat_partitions(buf: bytes, hs: int, ss: int, sp: int, hd: int) -> list[tuple[int, int | None, int, int]]:
+    """PC-98 NEC 파티션 테이블에서 모든 MS-DOS FAT 파티션 목록 반환.
+    각 항목: (poff, pt_off_in_img_or_None, pt_idx, sc)"""
     cylbytes = ss * sp * hd
-    pt_off = hs + ss
-    # 1) 표준 32바이트 NEC 파티션 엔트리 스캔
-    for i in range(16):
-        e = buf[pt_off + i * 32 : pt_off + (i + 1) * 32]
-        if len(e) < 32:
-            break
-        mid = e[0]
-        if mid == 0:
+    found: list[tuple[int, int | None, int, int]] = []
+    seen_poff: set[int] = set()
+
+    # 1) 표준 32바이트 NEC 파티션 엔트리 스캔 (hs+ss 우선, ss==256 등 변종 대비 hs+512도 체크)
+    pt_rel_cands = [ss]
+    if ss != 512:
+        pt_rel_cands.append(512)
+    for pt_rel in pt_rel_cands:
+        pt_off = hs + pt_rel
+        if pt_off + 32 > len(buf):
             continue
-        if (mid & 0x7F) in (0x10, 0x11, 0x20, 0x21):
-            sc = struct.unpack_from("<H", e, 10)[0]
-            sh = e[9]
-            ssec = e[8]
-            poff = hs + (sc * hd + sh) * sp * ss + ssec * ss
-            if poff + 512 <= len(buf) and buf[poff] in (0xEB, 0xE9):
-                return poff
-    # 2) 폴백: 실린더 1 (표준 MS-DOS 6.20 HDI) 또는 파티션 없는 슈퍼플로피(hs)
-    for cand in (hs + cylbytes, hs):
-        if cand + 512 <= len(buf) and buf[cand] in (0xEB, 0xE9):
-            bps = struct.unpack_from("<H", buf, cand + 11)[0]
-            if bps in (256, 512, 1024, 2048):
-                return cand
-    raise ValueError("HDI/NHD 내부에서 PC-98 MS-DOS 파티션을 찾지 못했습니다.")
+        for i in range(16):
+            e = buf[pt_off + i * 32 : pt_off + (i + 1) * 32]
+            if len(e) < 32:
+                break
+            mid = e[0]
+            if mid == 0:
+                continue
+            if (mid & 0x7F) in _VALID_FAT_MIDS:
+                sc = struct.unpack_from("<H", e, 10)[0]
+                sh = e[9]
+                ssec = e[8]
+                poff = hs + (sc * hd + sh) * sp * ss + ssec * ss
+                if poff not in seen_poff and _is_valid_fat_bpb(buf, poff):
+                    seen_poff.add(poff)
+                    found.append((poff, pt_rel, i, sc))
+
+    # 2) 폴백: 실린더 1 (표준 MS-DOS HDI) 또는 파티션 없는 슈퍼플로피(hs)
+    for cand, sc_fb in ((hs + cylbytes, 1), (hs, 0)):
+        if cand not in seen_poff and _is_valid_fat_bpb(buf, cand):
+            seen_poff.add(cand)
+            found.append((cand, None, 0, sc_fb))
+
+    if not found:
+        raise ValueError("HDI/NHD 내부에서 PC-98 MS-DOS 파티션을 찾지 못했습니다.")
+    return found
 
 
-def parse_hdi_bytes(buf: bytes) -> tuple[list[dict], bytes]:
-    """HDI 바이트 -> (파일/디렉터리 목록, 원본 HDI 바이트)"""
+def _find_pc98_fat_offset(buf: bytes, hs: int, ss: int, sp: int, hd: int) -> int:
+    return _find_pc98_fat_partitions(buf, hs, ss, sp, hd)[0][0]
+
+
+def parse_hdi_partitions(buf: bytes) -> list[tuple[list[dict], build_hdi.UniversalTemplate]]:
+    """HDI 바이트 -> [(파일/디렉터리 목록, UniversalTemplate), ...] (멀티 파티션 지원)"""
     if len(buf) < 4096 + 1024:
         raise ValueError("HDI 파일 크기가 너무 작습니다.")
     hs = struct.unpack_from("<I", buf, 8)[0]
     ss, sp, hd = struct.unpack_from("<3I", buf, 16)
     if hs < 512 or hs >= len(buf) or ss == 0 or sp == 0 or hd == 0:
         raise ValueError("유효한 HDI 헤더가 아닙니다.")
-    poff = _find_pc98_fat_offset(buf, hs, ss, sp, hd)
-    _, walk = build_hdi.read_fat_volume(buf, poff)
-    return list(walk()), buf
+    parts = _find_pc98_fat_partitions(buf, hs, ss, sp, hd)
+    out = []
+    for poff, pt_rel, pt_idx, sc in parts:
+        try:
+            _, walk = build_hdi.read_fat_volume(buf, poff)
+            items = list(walk())
+            tpl = build_hdi.UniversalTemplate.from_disk_image(buf, hs, ss, sp, hd, poff, pt_rel, pt_idx, sc)
+            out.append((items, tpl))
+        except Exception:
+            continue
+    if not out:
+        raise ValueError("HDI 내부 FAT 파일시스템을 읽지 못했습니다.")
+    return out
 
 
-def parse_nhd_bytes(buf: bytes) -> list[dict]:
-    """T98-Next NHD 바이트 -> 파일/디렉터리 목록"""
+def parse_nhd_partitions(buf: bytes) -> list[tuple[list[dict], build_hdi.UniversalTemplate]]:
+    """T98-Next NHD 바이트 -> [(파일/디렉터리 목록, UniversalTemplate), ...]"""
     if len(buf) < 0x200 or not buf.startswith(b"T98HDDIMAGE.R0"):
         raise ValueError("유효한 NHD 이미지가 아닙니다.")
     hs = struct.unpack_from("<I", buf, 0x110)[0]
     cyl, hd, sp, ss = struct.unpack_from("<IHHH", buf, 0x114)
-    poff = _find_pc98_fat_offset(buf, hs, ss, sp, hd)
-    _, walk = build_hdi.read_fat_volume(buf, poff)
-    return list(walk())
+    if hs < 0x200 or hs >= len(buf) or ss == 0 or sp == 0 or hd == 0:
+        raise ValueError("유효한 NHD 헤더가 아닙니다.")
+    parts = _find_pc98_fat_partitions(buf, hs, ss, sp, hd)
+    out = []
+    for poff, pt_rel, pt_idx, sc in parts:
+        try:
+            _, walk = build_hdi.read_fat_volume(buf, poff)
+            items = list(walk())
+            tpl = build_hdi.UniversalTemplate.from_disk_image(buf, hs, ss, sp, hd, poff, pt_rel, pt_idx, sc)
+            out.append((items, tpl))
+        except Exception:
+            continue
+    if not out:
+        raise ValueError("NHD 내부 FAT 파일시스템을 읽지 못했습니다.")
+    return out
+
+
+def parse_hdi_bytes(buf: bytes) -> tuple[list[dict], bytes]:
+    items, _ = parse_hdi_partitions(buf)[0]
+    return items, buf
+
+
+def parse_nhd_bytes(buf: bytes) -> list[dict]:
+    items, _ = parse_nhd_partitions(buf)[0]
+    return items
 
 
 def parse_fdi_bytes(buf: bytes) -> list[dict]:
-    """Anex86 FDI / raw HDM 바이트 -> FAT12 파일 목록"""
+    """Anex86 FDI / raw HDM / XDF / FLP / IMG 바이트 -> FAT12 파일 목록"""
     if len(buf) < 4096:
-        raise ValueError("FDI 파일이 너무 작습니다.")
-    # raw HDM (1,261,568B = 1.25MB PC-98 2HD) 또는 4KB FDI 헤더 판별
-    if len(buf) in (1261568, 1474560, 737280, 655360) and buf[0] in (0xEB, 0xE9):
+        raise ValueError("플로피 이미지 파일이 너무 작습니다.")
+    hs = None
+    # 1) raw 디스크 이미지(HDM/XDF/FLP/IMG) — 오프셋 0에 유효한 FAT BPB가 있으면 바로 인식
+    if _is_valid_fat_bpb(buf, 0):
         hs = 0
     else:
-        hs = struct.unpack_from("<I", buf, 8)[0]
-        if hs >= len(buf):
-            raise ValueError("유효한 FDI 헤더가 아닙니다.")
+        # 2) Anex86 FDI 헤더(offset 8 = 헤더 크기, 보통 4096)
+        cand_hs = struct.unpack_from("<I", buf, 8)[0]
+        if 0 < cand_hs < len(buf) and _is_valid_fat_bpb(buf, cand_hs):
+            hs = cand_hs
+        elif len(buf) > 4096 and _is_valid_fat_bpb(buf, 4096):
+            hs = 4096
+        elif 0 < cand_hs < len(buf):
+            hs = cand_hs
+    if hs is None:
+        raise ValueError("유효한 FDI/HDM FAT12 이미지를 찾지 못했습니다.")
     _, walk = build_hdi.read_fat_volume(buf, hs)
     return [f for f in walk() if f["kind"] == "F"]
 
 
 def parse_d88_bytes(buf: bytes) -> list[dict]:
-    """PC-98 D88/D98 플로피 이미지 -> 평탄화 FAT12 파일 목록"""
+    """PC-98 D88/D98 플로피 이미지 -> 평탄화 FAT12 파일 목록 (16B 섹터 헤더 정확 파싱 + 중복 섹터 제거)"""
     if len(buf) < 0x2B0:
         raise ValueError("D88 파일이 너무 작습니다.")
     disk_size = struct.unpack_from("<I", buf, 0x1C)[0]
@@ -408,19 +554,89 @@ def parse_d88_bytes(buf: bytes) -> list[dict]:
         nsec = struct.unpack_from("<H", buf, p + 4)[0]
         if nsec == 0 or nsec > 64:
             continue
-        sectors = []
+        by_r: dict[int, bytes] = {}
         for _ in range(nsec):
             if p + 16 > disk_size:
                 break
-            c, h, r, n, _, _, _, _, sz = struct.unpack_from("<BBBBBBBB5xH", buf, p)
+            # D88 섹터 헤더(16B): C(1), H(1), R(1), N(1), nsec(2), dens(1), del(1), stat(1), rsv(5), sz(2)
+            c, h, r, n, _, _, _, _, sz = struct.unpack_from("<BBBBHBBB5xH", buf, p)
             p += 16
-            sectors.append((r, buf[p : p + sz]))
+            if p + sz > disk_size:
+                break
+            if r not in by_r:
+                by_r[r] = buf[p : p + sz]
             p += sz
-        sectors.sort(key=lambda x: x[0])
-        for _, sdata in sectors:
-            flat += sdata
+        for r in sorted(by_r):
+            flat += by_r[r]
     if len(flat) < 2048:
         raise ValueError("D88에서 섹터 데이터를 추출하지 못했습니다.")
+    _, walk = build_hdi.read_fat_volume(bytes(flat), 0)
+    return [f for f in walk() if f["kind"] == "F"]
+
+
+def parse_nfd_bytes(buf: bytes) -> list[dict]:
+    """T98-Next NFD (r0 / r1) 플로피 이미지 -> 평탄화 FAT12 파일 목록"""
+    if len(buf) < 0x120:
+        raise ValueError("NFD 파일이 너무 작습니다.")
+    sig = buf[:14]
+    if sig == b"T98FDDIMAGE.R0":
+        hdr_sz = struct.unpack_from("<I", buf, 0x110)[0]
+        data_p = hdr_sz
+        flat = bytearray()
+        # 163 tracks * 26 sectors * 16 bytes starting at 0x120
+        info_p = 0x120
+        for _ in range(163):
+            by_r: dict[int, bytes] = {}
+            for _ in range(26):
+                if info_p + 16 > hdr_sz:
+                    break
+                c, h, r, n = buf[info_p], buf[info_p + 1], buf[info_p + 2], buf[info_p + 3]
+                info_p += 16
+                if c == 0xFF:
+                    continue
+                sz = 128 << min(n, 7)
+                if data_p + sz > len(buf):
+                    break
+                if r not in by_r:
+                    by_r[r] = buf[data_p : data_p + sz]
+                data_p += sz
+            for r in sorted(by_r):
+                flat += by_r[r]
+    elif sig == b"T98FDDIMAGE.R1":
+        hdr_sz = struct.unpack_from("<I", buf, 0x110)[0]
+        trk_offs = [struct.unpack_from("<I", buf, 0x120 + i * 4)[0] for i in range(164)]
+        data_p = hdr_sz
+        flat = bytearray()
+        for toff in trk_offs:
+            if toff == 0 or toff + 16 > hdr_sz:
+                continue
+            w_sec, w_diag = struct.unpack_from("<HH", buf, toff)
+            sp = toff + 16
+            by_r = {}
+            for _ in range(w_sec):
+                if sp + 16 > hdr_sz:
+                    break
+                c, h, r, n = buf[sp], buf[sp + 1], buf[sp + 2], buf[sp + 3]
+                sp += 16
+                sz = 128 << min(n, 7)
+                if data_p + sz > len(buf):
+                    break
+                if r not in by_r:
+                    by_r[r] = buf[data_p : data_p + sz]
+                data_p += sz
+            # skip diag data if present
+            for _ in range(w_diag):
+                if sp + 16 > hdr_sz:
+                    break
+                diag_sz = struct.unpack_from("<I", buf, sp + 12)[0]
+                sp += 16
+                data_p += diag_sz
+            for r in sorted(by_r):
+                flat += by_r[r]
+    else:
+        raise ValueError("지원하지 않는 NFD 헤더 형식입니다.")
+    if len(flat) < 2048:
+        raise ValueError("NFD에서 섹터 데이터를 추출하지 못했습니다.")
     _, walk = build_hdi.read_fat_volume(bytes(flat), 0)
     return [f for f in walk() if f["kind"] == "F"]
 
@@ -429,9 +645,9 @@ def parse_d88_bytes(buf: bytes) -> list[dict]:
 # 3. 입력 수집 및 게임 자동 판별 (Nooch 1 / Nooch 2 / Nooch 3)
 # ---------------------------------------------------------------------------
 def _guess_disk_letter(disk_name: str, files: list[dict], game_num: int) -> str:
-    """디스크 내부 마커 파일 또는 파일명에서 디스크 문자(A..G)를 정밀 판별."""
+    """디스크 내부 마커 파일, 파일명 패턴(괄호/TOSEC/Neo Kobe 포함), 내용 휴리스틱으로 디스크 문자(A..G) 정밀 판별."""
     names = {f["path"].upper().split("\\")[-1] for f in files}
-    # 1) 내부 마커 우선
+    # 1) 내부 마커 최우선
     for letter in "ABCDEFG":
         if f"{letter}DISK.DAT" in names or f"{letter}DISK.ENV" in names:
             return letter
@@ -441,24 +657,57 @@ def _guess_disk_letter(disk_name: str, files: list[dict], game_num: int) -> str:
     elif game_num == 2:
         if "NOOCH2.EXE" in names or "SYSTEM.MAC" in names:
             return "A"
+        if "SEEN002.TXT" in names:
+            return "C"
+        if "SEEN017.TXT" in names:
+            return "D"
+        if "SEEN049.TXT" in names:
+            return "E"
+        if "SEEN063.TXT" in names:
+            return "F"
+        if "VS_REMY.PDT" in names:
+            return "G"
     elif game_num == 3:
         if "SEEN_A.TXT" in names or "SYSTEM.MAC" in names:
             return "A"
         if "NK3.EXE" in names or "TEXTMAP.DAT" in names or "NSEL.DAT" in names:
             return "B"
-        # Nooch 3 Disk C~G는 데이터/이미지 볼륨: 파일명에서 문자 추출
-    # 2) 파일명 패턴 (예: Nooch3_C.fdi, Nooch 1 Disk B.fdi, nooch2d.fdi, Disk_3.fdi)
+        if "CHAR04.DAT" in names or "CHIP04.DAT" in names:
+            return "C"
+        if "CHAR09.DAT" in names or "CHIP09.DAT" in names:
+            return "D"
+        if "CHAR12.DAT" in names or "CHIP12.DAT" in names:
+            return "E"
+        if "CHAR15.DAT" in names or "CHIP15.DAT" in names:
+            return "F"
+
+    # 2) 파일명 패턴 — Neo Kobe "(Disk A)", TOSEC "(Disk 1 of 5)", "[Disk B]", "Nooch3_C", "nooch2d" 등 모두 지원
     stem = Path(disk_name).stem.upper()
-    m = re.search(r"(?:DISK[ _-]?|FD[ _-]?|[ _-])([A-G])$", stem)
+    m = re.search(r"(?:DISK|FD)\s*[_-]?\s*([A-G])(?:\b|[\)\]\s_.-]|$)", stem)
+    if m:
+        return m.group(1)
+    m = re.search(r"(?:DISK|FD)\s*[_-]?\s*([1-7])(?:\s*OF\s*\d+)?(?:\b|[\)\]\s_.-]|$)", stem)
+    if m:
+        return "ABCDEFG"[int(m.group(1)) - 1]
+    m = re.search(r"[ _-]([A-G])$", stem)
     if m:
         return m.group(1)
     m = re.search(r"([A-G])$", stem)
     if m:
         return m.group(1)
-    m = re.search(r"(?:DISK[ _-]?|FD[ _-]?|[ _-])([1-7])$", stem)
+    m = re.search(r"[ _-]([1-7])$", stem)
     if m:
         return "ABCDEFG"[int(m.group(1)) - 1]
     return "A"
+
+
+def _is_alt_disk_path(rel_path: str) -> bool:
+    low = rel_path.replace("\\", "/").lower()
+    if "/alts/" in f"/{low}" or low.startswith("alts/"):
+        return True
+    if re.search(r"[\[\(]\s*alt\b", low):
+        return True
+    return False
 
 
 def _detect_game_from_filenames(names_upper: set[str]) -> int | None:
@@ -585,14 +834,14 @@ def _patch_game_filemap(
         replacements[exe_key] = exe2
         replacements[f"{pref}NAME.DAT"] = pc98_korean.encode_pc98_korean(protag_kr)
         replacements[f"{pref}KRFONT16.DAT"] = bundle.krfont16
-        for rel_k, fbytes in nooch_extra_translations.get_extra_hdi_files(1).items():
+        for rel_k, fbytes in nooch_extra_translations.get_extra_hdi_files(2).items():
             sub = rel_k.split("\\", 1)[-1]
             replacements[f"{pref}{sub}"] = fbytes
 
         seen_keys = sorted(
             k for k in file_map
             if k.startswith(pref + "SEEN") and k.endswith(".TXT")
-            and "\\ORIG\\" not in k and not k.endswith("SEEN200.TXT")
+            and "\\ORIG\\" not in k
         )
         total_patched = 0
         for key in seen_keys:
@@ -604,6 +853,22 @@ def _patch_game_filemap(
             hdr = raw[:i0]
             body_raw = raw[i0:]
             has_nul = body_raw.endswith(b"\x00")
+            if fname == "SEEN200.TXT":
+                m_epi = body_raw.find(b"(MLPURURU.OOO1*)")
+                m_end = body_raw.find(b"\x85\x73(w010)", m_epi if m_epi >= 0 else 0)
+                if m_epi >= 0 and m_end > m_epi:
+                    epi_start = m_epi + len(b"(MLPURURU.OOO1*)")
+                    epi_str = nooch_patcher.decode_n2_body(body_raw[epi_start:m_end], words2)
+                    epi_patched, patched = _split_and_patch_text_stream_hashed(
+                        epi_str, sec_maps.get(fname, {}), global_map,
+                        var_placeholder="＊", var_token=b"\x81\x96", esc4_mode=True,
+                    )
+                    new_body = body_raw[:epi_start] + epi_patched + body_raw[m_end:]
+                    if len(new_body) > 62000:
+                        raise RuntimeError(f"Nooch 2 {fname} 크기 초과: {len(new_body)}B")
+                    replacements[key] = hdr + new_body
+                    total_patched += patched
+                continue
             decoded_str = nooch_patcher.decode_n2_body(body_raw, words2)
             new_body, patched = _split_and_patch_text_stream_hashed(
                 decoded_str, sec_maps.get(fname, {}), global_map,
@@ -676,7 +941,8 @@ def _patch_game_filemap(
                     continue
                 m_jp = nooch_patcher.decode_n3_text(m_raw, tm_words)
                 m_h = _hfull(m_jp)
-                m_kr = smap.get(m_h) or global_map.get(m_h)
+                m_hs = _hfull(m_jp.strip())
+                m_kr = smap.get(m_h) or global_map.get(m_h) or smap.get(m_hs) or global_map.get(m_hs)
                 if m_kr:
                     new_menus.append(nooch_patcher.encode_n3_korean(m_kr)[:40])
                     total_patched += 1
@@ -777,7 +1043,10 @@ def _tree_to_filemap(root: build_hdi.Node) -> dict[str, bytes]:
 
 
 def _assemble_fdi_tree(game_num: int, disk_entries: list[tuple[str, list[dict]]], tpl) -> build_hdi.Node:
-    """다중 FDI/D88 디스크 목록 [(disk_name, files), ...]을 부팅 가능 HDI 트리로 조립."""
+    """다중 FDI/HDM/D88/NFD 디스크 목록 [(disk_name, files), ...]을 부팅 가능 HDI 트리로 조립."""
+    is_fd = bool(getattr(tpl, "is_freedos", False))
+    himem_line = "DEVICE=A:\\HIMEMX.EXE\nDOS=HIGH\n" if is_fd else "DEVICE=A:\\HIMEM.SYS\nDOS=HIGH,UMB\n"
+
     # 각 디스크에 문자(A..G) 부여 및 정렬
     labeled = []
     used_letters: set[str] = set()
@@ -795,8 +1064,8 @@ def _assemble_fdi_tree(game_num: int, disk_entries: list[tuple[str, list[dict]]]
     if game_num == 1:
         root = build_hdi.base_root(
             tpl,
-            "DEVICE=A:\\HIMEM.SYS\nDOS=HIGH,UMB\nFILES=20\nBUFFERS=20\n",
-            "@ECHO OFF\nCD \\NOOCH\nPDT_DISP BON\nNA -o25 -f6\nNOOCH AAAAA\nCD \\\n",
+            f"{himem_line}FILES=25\nBUFFERS=20\n",
+            "@ECHO OFF\nCD \\NOOCH\nPDT_DISP BON\nNA -o25 -f9 -t\nNOOCH AAAAA\nCD \\\n",
         )
         g = root.mkdir("NOOCH")
         orig = None
@@ -817,7 +1086,7 @@ def _assemble_fdi_tree(game_num: int, disk_entries: list[tuple[str, list[dict]]]
     elif game_num == 2:
         root = build_hdi.base_root(
             tpl,
-            "DEVICE=A:\\HIMEM.SYS\nDOS=HIGH,UMB\nFILES=20\nBUFFERS=25\n",
+            f"{himem_line}FILES=25\nBUFFERS=25\n",
             "@ECHO OFF\nNC2\n",
         )
         root.add(build_hdi.text_file(
@@ -852,7 +1121,7 @@ def _assemble_fdi_tree(game_num: int, disk_entries: list[tuple[str, list[dict]]]
             menu = "@ECHO OFF\nCD \\NOOCH3\nNOOCH3\n"
         root = build_hdi.base_root(
             tpl,
-            "DEVICE=A:\\HIMEM.SYS\nDOS=HIGH,UMB\nFILES=30\nBUFFERS=15\n",
+            f"{himem_line}FILES=30\nBUFFERS=20\n",
             menu,
             batkey=True,
         )
@@ -871,10 +1140,82 @@ def _assemble_fdi_tree(game_num: int, disk_entries: list[tuple[str, list[dict]]]
     raise ValueError(f"Unsupported game {game_num}")
 
 
+def _assemble_folder_tree(game_num: int, folder: Path, tpl) -> build_hdi.Node:
+    """압축 푼 게임 파일 폴더(NOOCH.EXE / NOOCH2.EXE / NK3.EXE 직접 포함) -> 부팅 가능 HDI 트리."""
+    is_fd = bool(getattr(tpl, "is_freedos", False))
+    himem_line = "DEVICE=A:\\HIMEMX.EXE\nDOS=HIGH\n" if is_fd else "DEVICE=A:\\HIMEM.SYS\nDOS=HIGH,UMB\n"
+
+    # 게임 루트 디렉터리 자동 탐색
+    marker = {1: "NOOCH.EXE", 2: "NOOCH2.EXE", 3: "NK3.EXE"}[game_num]
+    game_root = folder
+    for r_dir, _, fnames in os.walk(folder):
+        if any(fn.upper() == marker for fn in fnames):
+            rp = Path(r_dir)
+            if game_num == 3 and rp.name.upper() == "B":
+                game_root = rp.parent
+            else:
+                game_root = rp
+            break
+
+    def add_dir_files(src_dir: Path, dst_node: build_hdi.Node):
+        for entry in sorted(src_dir.iterdir(), key=lambda p: p.name.upper()):
+            if entry.is_dir():
+                sub_name = entry.name.upper()[:8]
+                add_dir_files(entry, dst_node.mkdir(sub_name))
+            elif entry.is_file():
+                nm = entry.name.upper()
+                if nm in BOOT_KERNEL:
+                    continue
+                # DOS 8.3 호환 파일명만 탑재
+                base, _, ext = nm.partition(".")
+                if len(base.encode("cp932", "ignore")) > 8 or len(ext.encode("cp932", "ignore")) > 3 or not base:
+                    continue
+                data = entry.read_bytes()
+                dst_node.add(build_hdi.Node(nm, build_hdi.make_entry(nm, 0x20, 0, len(data)), data))
+
+    if game_num == 1:
+        root = build_hdi.base_root(
+            tpl,
+            f"{himem_line}FILES=25\nBUFFERS=20\n",
+            "@ECHO OFF\nCD \\NOOCH\nPDT_DISP BON\nNA -o25 -f9 -t\nNOOCH AAAAA\nCD \\\n",
+        )
+        add_dir_files(game_root, root.mkdir("NOOCH"))
+        return root
+    elif game_num == 2:
+        root = build_hdi.base_root(
+            tpl,
+            f"{himem_line}FILES=25\nBUFFERS=25\n",
+            "@ECHO OFF\nNC2\n",
+        )
+        root.add(build_hdi.text_file(
+            "NC2.BAT",
+            "Echo off\nCd \\NOOCH2\nBondisp.exe\nNa -o25 -f6\nNooch2.Exe\nNa -r\nCd \\\n",
+        ))
+        add_dir_files(game_root, root.mkdir("NOOCH2"))
+        return root
+    elif game_num == 3:
+        root = build_hdi.base_root(
+            tpl,
+            f"{himem_line}FILES=30\nBUFFERS=20\n",
+            "@ECHO OFF\nCD \\NOOCH3\nNOOCH3\n",
+        )
+        g = root.mkdir("NOOCH3")
+        add_dir_files(game_root, g)
+        # B\NOOCH3.BAT가 있고 루트 NOOCH3에 없으면 복사
+        for c in g.children:
+            if c.is_dir and c.name.upper() == "B":
+                for bc in c.children:
+                    if not bc.is_dir and bc.name.upper().endswith(".BAT"):
+                        g.add(build_hdi.Node(bc.name, bc.entry, bc.data))
+        g.children.sort(key=lambda c: (c.is_dir,))
+        return root
+    raise ValueError(f"Unsupported game {game_num}")
+
+
 def _items_to_root(items: list[dict], tpl) -> build_hdi.Node:
-    """HDI/NHD 내부 파일 리스트 -> build_hdi.Node 루트 트리."""
+    """HDI/NHD 내부 파일 리스트 -> build_hdi.Node 루트 트리 (원본 시스템 파일 선두 배치 + 나머지 100% 보존)."""
     root = build_hdi.Node("")
-    sys_names = {"IO.SYS", "MSDOS.SYS", "COMMAND.COM", "HIMEM.SYS"}
+    sys_names = {f["path"].upper() for f in tpl.sysfiles}
     for f in tpl.sysfiles:
         root.add(build_hdi.Node(f["path"], f["entry"], f["data"]))
     for item in items:
@@ -896,7 +1237,7 @@ def _items_to_root(items: list[dict], tpl) -> build_hdi.Node:
 
 
 # ---------------------------------------------------------------------------
-# 5. 통합 패치 실행기 (HDI / NHD / 다중 FDI / D88 / ZIP / 폴더 지원)
+# 5. 통합 패치 실행기 (HDI / NHD / 다중 FDI·HDM·D88·NFD / ZIP / 폴더 지원)
 # ---------------------------------------------------------------------------
 def run_patch(
     input_paths: list[Path],
@@ -912,12 +1253,14 @@ def run_patch(
     target_game, app_title, target_label = get_app_info()
     step(5, f"[{app_title}] 패치 번들 로드 중...")
     bundle = PatchBundle()
+    ver_str = bundle.version or APP_VERSION
     if bundle.target_game in (1, 2, 3):
         target_game = bundle.target_game
         target_label = f"Nooch {target_game}"
 
-    # 1) 입력 확장: 단일 .fdi/.d88 선택 시 같은 폴더의 형제 플로피 자동 포함
-    expanded: list[Path] = []
+    # 1) 입력 확장: 단일 플로피 선택 시 같은 폴더의 형제 플로피 자동 포함, 압축 푼 게임 폴더 직접 지원
+    expanded: list[tuple[Path, bool]] = []  # (path, is_alt)
+    raw_game_folders: list[Path] = []
     seen_p: set[Path] = set()
     for p in input_paths:
         rp = p.resolve()
@@ -930,88 +1273,92 @@ def run_patch(
             for s in sibs:
                 rs = s.resolve()
                 if rs not in seen_p:
-                    seen_p.add(rs); expanded.append(rs)
+                    seen_p.add(rs)
+                    expanded.append((rs, _is_alt_disk_path(rs.name)))
         elif rp.is_dir():
+            found_img = False
             for root_d, _, fnames in os.walk(rp):
                 for fn in sorted(fnames):
                     fp = (Path(root_d) / fn).resolve()
                     if fp.suffix.lower() in (FLOPPY_EXTS | HDD_EXTS | ARCHIVE_EXTS):
+                        found_img = True
                         if fp not in seen_p:
-                            seen_p.add(fp); expanded.append(fp)
+                            seen_p.add(fp)
+                            rel = str(fp.relative_to(rp))
+                            expanded.append((fp, _is_alt_disk_path(rel)))
+            if not found_img:
+                raw_game_folders.append(rp)
         else:
             if rp not in seen_p:
-                seen_p.add(rp); expanded.append(rp)
+                seen_p.add(rp)
+                expanded.append((rp, _is_alt_disk_path(rp.name)))
 
-    if not expanded:
-        raise ValueError("처리할 HDI / FDI / D88 / ZIP 파일을 찾지 못했습니다.")
+    if not expanded and not raw_game_folders:
+        raise ValueError("처리할 HDI / NHD / FDI / HDM / D88 / NFD / ZIP 파일 또는 게임 폴더를 찾지 못했습니다.")
 
     # 2) 입력 파싱: HDD 이미지(각각 독립 잡) vs 플로피 디스크(그룹화)
     hdd_jobs: list[tuple[str, bytes, Path, str]] = []  # (name, data, default_out_dir, ext)
-    floppy_blobs: list[tuple[str, list[dict], Path]] = []  # (name, files, parent_dir)
+    # (group_key, disk_name, files, parent_dir, is_alt)
+    floppy_blobs: list[tuple[str, str, list[dict], Path, bool]] = []
 
-    def ingest_blob(name: str, data: bytes, parent_dir: Path, depth: int = 0):
+    def ingest_blob(name: str, data: bytes, parent_dir: Path, group_key: str, is_alt: bool = False, depth: int = 0):
         if depth > 3:
             return
         ext = Path(name).suffix.lower()
         if ext in ARCHIVE_EXTS:
             step(12, f"압축 파일 검사 중: {name}")
+            zip_group = f"zip::{parent_dir}\\{name}"
             with zipfile.ZipFile(io.BytesIO(data)) as zf:
                 for info in zf.infolist():
                     if info.is_dir() or info.file_size > 128 * 1024 * 1024:
                         continue
                     sub_ext = Path(info.filename).suffix.lower()
                     if sub_ext in (HDD_EXTS | FLOPPY_EXTS | ARCHIVE_EXTS):
-                        ingest_blob(Path(info.filename).name, zf.read(info.filename), parent_dir, depth + 1)
+                        sub_alt = is_alt or _is_alt_disk_path(info.filename)
+                        ingest_blob(Path(info.filename).name, zf.read(info.filename), parent_dir, zip_group, sub_alt, depth + 1)
         elif ext in HDD_EXTS:
             hdd_jobs.append((name, data, parent_dir, ext))
         elif ext in FLOPPY_EXTS:
             step(15, f"플로피 이미지 읽는 중: {name}")
-            files = parse_d88_bytes(data) if ext in (".d88", ".d98") else parse_fdi_bytes(data)
-            floppy_blobs.append((name, files, parent_dir))
+            if ext in (".d88", ".d98"):
+                files = parse_d88_bytes(data)
+            elif ext == ".nfd":
+                files = parse_nfd_bytes(data)
+            else:
+                files = parse_fdi_bytes(data)
+            floppy_blobs.append((group_key, name, files, parent_dir, is_alt))
 
-    for fp in expanded:
-        ingest_blob(fp.name, fp.read_bytes(), fp.parent)
+    for fp, is_alt in expanded:
+        ingest_blob(fp.name, fp.read_bytes(), fp.parent, f"dir::{fp.parent}", is_alt=is_alt)
 
     results: list[dict] = []
 
-    # 3) HDD(.hdi / .nhd) 잡 처리
-    total_jobs = len(hdd_jobs) + (1 if floppy_blobs else 0)
+    # 3) HDD(.hdi / .nhd) 잡 처리 (범용 FAT12/FAT16 + 원본 지오메트리·DOS 100% 보존!)
+    total_jobs = len(hdd_jobs) + (1 if floppy_blobs else 0) + len(raw_game_folders)
     done_jobs = 0
 
     for name, data, def_out, ext in hdd_jobs:
         pct_base = 20 + int(70 * done_jobs / max(1, total_jobs))
         step(pct_base, f"디스크 이미지 분석 중: {name}")
-        if ext == ".hdi":
-            items, raw_hdi = parse_hdi_bytes(data)
-            # 원본 HDI 템플릿(IPL/PBR/DOS) 우선 사용 (호환성 100%)
-            import tempfile
-            with tempfile.NamedTemporaryFile(suffix=".hdi", delete=False) as tf:
-                tf.write(raw_hdi)
-                tmp_hdi = tf.name
-            try:
-                tpl = build_hdi.Template(tmp_hdi)
-            except Exception:
-                tpl = CleanFat12Template(items)
-            finally:
-                try:
-                    os.unlink(tmp_hdi)
-                except OSError:
-                    pass
-        else:
-            items = parse_nhd_bytes(data)
-            tpl = _template_from_nhd(data, items)
-
-        file_map = {x["path"].upper(): x["data"] for x in items if x["kind"] == "F"}
-        game_num = _detect_game_from_filenames(set(file_map.keys()))
-        if game_num is None:
+        part_list = parse_hdi_partitions(data) if ext == ".hdi" else parse_nhd_partitions(data)
+        chosen = None
+        for items, tpl in part_list:
+            fmap = {x["path"].upper(): x["data"] for x in items if x["kind"] == "F"}
+            gnum = _detect_game_from_filenames(set(fmap.keys()))
+            if gnum is not None:
+                chosen = (items, tpl, fmap, gnum)
+                break
+        if chosen is None:
             log(f"  [건너뜀] {target_label} 게임 파일이 감지되지 않음: {name}")
             done_jobs += 1
             continue
+
+        items, tpl, file_map, game_num = chosen
         if target_game is not None and game_num != target_game:
             raise ValueError(
                 f"이 패처는 Nooch {target_game} 전용입니다.\n"
                 f"입력하신 파일({name})은 Nooch {game_num}으로 감지되었습니다.\n"
-                f"Nooch{game_num}_한글패처_{APP_VERSION}.exe 를 사용해 주세요."
+                f"Nooch {game_num} 전용 한글패처를 사용해 주세요."
             )
 
         step(pct_base + 10, f"Nooch {game_num} 감지됨 ({name}) — 한글 패치 적용 시작")
@@ -1021,7 +1368,7 @@ def run_patch(
 
         target_dir = out_dir or def_out
         target_dir.mkdir(parents=True, exist_ok=True)
-        out_path = _unique_out_path(target_dir, f"Nooch {game_num}_한글판_{APP_VERSION}.hdi")
+        out_path = _unique_out_path(target_dir, f"Nooch {game_num}_한글판_{ver_str}.hdi")
         step(pct_base + 50, f"부팅 가능 한글 HDI 생성 중: {out_path.name}")
         build_hdi.build_hdi(tpl, root, str(out_path), f"NOOCH{game_num}_KR", free_mb=2)
         sha = hashlib.sha256(out_path.read_bytes()).hexdigest()[:16]
@@ -1036,37 +1383,46 @@ def run_patch(
         log(f"  [완료] {out_path} ({out_path.stat().st_size / 1048576:.2f} MB, SHA256:{sha}...)")
         done_jobs += 1
 
-    # 4) 다중 플로피(.fdi / .d88) 잡 처리 (게임별 자동 그룹핑 -> 단일 부팅 HDI 출력!)
+    # 4) 다중 플로피(.fdi / .hdm / .d88 / .nfd / [FD].zip) 잡 처리 -> FreeDOS(98) 부팅 가능 단일 한글 HDI 출력!
     if floppy_blobs:
-        # 폴더별 또는 전체 플로피에서 게임 판별
-        by_parent: dict[Path, list[tuple[str, list[dict]]]] = {}
-        for dname, files, pdir in floppy_blobs:
-            by_parent.setdefault(pdir, []).append((dname, files))
+        by_group: dict[str, list[tuple[str, list[dict], Path, bool]]] = {}
+        for gkey, dname, files, pdir, is_alt in floppy_blobs:
+            by_group.setdefault(gkey, []).append((dname, files, pdir, is_alt))
 
-        for pdir, disks in by_parent.items():
-            all_names = {f["path"].upper() for _, flist in disks for f in flist}
+        for gkey, raw_disks in by_group.items():
+            # 메인 디스크가 존재하면 alts/ 및 [Alt N] 대체 디스크는 자동 제외
+            main_disks = [(d, f, p) for d, f, p, alt in raw_disks if not alt]
+            if main_disks:
+                skipped_alts = len(raw_disks) - len(main_disks)
+                if skipped_alts:
+                    log(f"  [안내] 대체(Alt) 디스크 {skipped_alts}장 자동 제외 (메인 디스크 {len(main_disks)}장 사용)")
+                disks = main_disks
+            else:
+                disks = [(d, f, p) for d, f, p, _ in raw_disks]
+
+            pdir = disks[0][2]
+            all_names = {f["path"].upper() for _, flist, _ in disks for f in flist}
             game_num = _detect_game_from_filenames(all_names)
             if game_num is None:
-                log(f"  [건너뜀] {target_label} 플로피를 판별하지 못했습니다: {pdir}")
+                log(f"  [건너뜀] {target_label} 플로피를 판별하지 못했습니다: {gkey}")
                 continue
             if target_game is not None and game_num != target_game:
                 raise ValueError(
                     f"이 패처는 Nooch {target_game} 전용입니다.\n"
                     f"입력하신 플로피({pdir.name})는 Nooch {game_num}으로 감지되었습니다.\n"
-                    f"Nooch{game_num}_한글패처_{APP_VERSION}.exe 를 사용해 주세요."
+                    f"Nooch {game_num} 전용 한글패처를 사용해 주세요."
                 )
-            step(35, f"Nooch {game_num} 플로피 {len(disks)}장 감지 -> 단일 HDI 조립 중...")
-            all_disk_files = [f for _, flist in disks for f in flist]
-            fdi_tpl = CleanFat12Template(all_disk_files)
-            root = _assemble_fdi_tree(game_num, disks, fdi_tpl)
+            step(35, f"Nooch {game_num} 플로피 {len(disks)}장 감지 -> FreeDOS(98) 부팅 가능 단일 HDI 조립 중...")
+            fdi_tpl = bundle.get_freedos98_template()
+            root = _assemble_fdi_tree(game_num, [(d, f) for d, f, _ in disks], fdi_tpl)
             file_map = _tree_to_filemap(root)
             repls, stats = _patch_game_filemap(game_num, file_map, bundle, log)
             _apply_replacements_to_tree(root, repls)
 
             target_dir = out_dir or pdir
             target_dir.mkdir(parents=True, exist_ok=True)
-            out_path = _unique_out_path(target_dir, f"Nooch {game_num}_한글판_{APP_VERSION}.hdi")
-            step(85, f"한글 HDI 생성 중: {out_path.name}")
+            out_path = _unique_out_path(target_dir, f"Nooch {game_num}_한글판_{ver_str}.hdi")
+            step(85, f"부팅 가능 한글 HDI 생성 중: {out_path.name}")
             build_hdi.build_hdi(fdi_tpl, root, str(out_path), f"NOOCH{game_num}_KR", free_mb=2)
             sha = hashlib.sha256(out_path.read_bytes()).hexdigest()[:16]
             results.append({
@@ -1079,6 +1435,45 @@ def run_patch(
             })
             log(f"  [완료] {out_path} ({out_path.stat().st_size / 1048576:.2f} MB, SHA256:{sha}...)")
 
+    # 5) 압축 푼 게임 폴더 직접 입력 처리 -> FreeDOS(98) 부팅 가능 단일 한글 HDI 출력!
+    for folder in raw_game_folders:
+        all_names = set()
+        for _, _, fnames in os.walk(folder):
+            for fn in fnames:
+                all_names.add(fn.upper())
+        game_num = _detect_game_from_filenames(all_names)
+        if game_num is None:
+            log(f"  [건너뜀] {target_label} 게임 파일이 감지되지 않음: {folder}")
+            continue
+        if target_game is not None and game_num != target_game:
+            raise ValueError(
+                f"이 패처는 Nooch {target_game} 전용입니다.\n"
+                f"입력하신 폴더({folder.name})는 Nooch {game_num}으로 감지되었습니다.\n"
+                f"Nooch {game_num} 전용 한글패처를 사용해 주세요."
+            )
+        step(40, f"Nooch {game_num} 게임 폴더 감지 ({folder.name}) -> FreeDOS(98) 부팅 가능 단일 HDI 조립 중...")
+        fd_tpl = bundle.get_freedos98_template()
+        root = _assemble_folder_tree(game_num, folder, fd_tpl)
+        file_map = _tree_to_filemap(root)
+        repls, stats = _patch_game_filemap(game_num, file_map, bundle, log)
+        _apply_replacements_to_tree(root, repls)
+
+        target_dir = out_dir or folder.parent
+        target_dir.mkdir(parents=True, exist_ok=True)
+        out_path = _unique_out_path(target_dir, f"Nooch {game_num}_한글판_{ver_str}.hdi")
+        step(85, f"부팅 가능 한글 HDI 생성 중: {out_path.name}")
+        build_hdi.build_hdi(fd_tpl, root, str(out_path), f"NOOCH{game_num}_KR", free_mb=2)
+        sha = hashlib.sha256(out_path.read_bytes()).hexdigest()[:16]
+        results.append({
+            "game": game_num,
+            "source": f"폴더 ({folder.name})",
+            "out_path": out_path,
+            "size": out_path.stat().st_size,
+            "sha256": sha,
+            "stats": stats,
+        })
+        log(f"  [완료] {out_path} ({out_path.stat().st_size / 1048576:.2f} MB, SHA256:{sha}...)")
+
     if not results:
         req_map = {
             1: "Nooch 1 원본 파일(NOOCH.EXE, SEEN1.TXT, TEXT.MAP)",
@@ -1088,7 +1483,7 @@ def run_patch(
         req_desc = req_map.get(target_game, "Nooch 1 / 2 / 3 원본 파일(NOOCH.EXE / NOOCH2.EXE / NK3.EXE)")
         raise ValueError(
             f"지원하는 {req_desc}을 찾지 못했습니다.\n"
-            "HDI 파일 또는 게임의 FDI 디스크 전 장을 함께 넣어 주세요."
+            "HDI/NHD 파일, 플로피 디스크(FDI/HDM/D88/NFD) 전 장, ZIP 또는 게임 폴더를 넣어 주세요."
         )
 
     step(100, f"모든 패치가 완료되었습니다! (총 {len(results)}개 HDI 생성)")
@@ -1221,8 +1616,8 @@ def launch_gui(initial_paths: list[str] | None = None):
         log_text.configure(state="disabled")
 
     append_log(f"{app_title} 준비 완료.")
-    append_log(f"지원 대상: {target_label} (.hdi, .nhd, .fdi 여러 장, .d88, .zip, 폴더)")
-    append_log("※ 에뮬레이터(Neko Project II 등)에서 별도 한글 폰트(anex86.bmp) 설정 없이 바로 실행됩니다.")
+    append_log(f"지원 대상: {target_label} (.hdi, .nhd, .fdi, .hdm, .d88, .nfd, .zip, 폴더)")
+    append_log("※ 에뮬레이터(Neko Project II, Anex86 등)에서 별도 한글 폰트(anex86.bmp) 설정 없이 바로 실행됩니다.")
 
     q: queue.Queue = queue.Queue()
     busy = {"flag": False}
@@ -1258,9 +1653,9 @@ def launch_gui(initial_paths: list[str] | None = None):
 
     def on_pick_files():
         fs = filedialog.askopenfilenames(
-            title=f"{app_title} - 원본 HDI / FDI / ZIP 선택",
+            title=f"{app_title} - 원본 HDI / NHD / FDI / HDM / D88 / NFD / ZIP 선택",
             filetypes=[
-                ("PC-98 이미지 / 압축 파일", "*.hdi *.nhd *.fdi *.d88 *.d98 *.hdm *.zip"),
+                ("PC-98 이미지 / 압축 파일", "*.hdi *.nhd *.fdi *.d88 *.d98 *.hdm *.xdf *.flp *.img *.nfd *.dup *.2hd *.zip"),
                 ("모든 파일", "*.*"),
             ],
         )

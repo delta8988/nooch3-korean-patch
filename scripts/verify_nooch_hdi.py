@@ -54,7 +54,7 @@ class Anex86FontChecker:
         self._cache: dict[tuple[int, int], bool] = {}
 
     def has_glyph(self, j1: int, j2: int) -> bool:
-        if (j1, j2) == (0x21, 0x21):  # 전각 공백
+        if (j1, j2) in ((0x21, 0x21), (0x2B, 0x21)):  # 전각 공백 및 NEC 반각 CGROM 공백(0x8640)
             return True
         key = (j1, j2)
         if key in self._cache:

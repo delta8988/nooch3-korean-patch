@@ -120,29 +120,42 @@ def _build_hash_table_for_game(game_num: int, nooch_dir: Path) -> dict:
 def build_bundle(
     font_bmp: Path,
     out_zip: Path,
-    nooch_dir: Path = Path(r"D:\Nooch"),
+    nooch_dir: Path = Path(r"D:\Project\Nooch"),
     target_game: int | None = None,
+    version: str | None = None,
 ) -> Path:
-    tag = f"Nooch {target_game} 전용 (Clean SHA-256)" if target_game else "Nooch 1·2·3 통합 (Clean SHA-256)"
+    if version is None:
+        version = "1.09" if target_game == 3 else "1.1"
+    tag = f"Nooch {target_game} 전용 v{version} (Clean SHA-256 + FreeDOS98)" if target_game else f"Nooch 1·2·3 통합 v{version} (Clean SHA-256 + FreeDOS98)"
     print(f"[클린 패치 번들 빌드 ({tag})] 출력: {out_zip}")
     krfont16 = gaiji_font_patch.build_krfont16_dat(font_bmp)
 
     meta = {
-        "version": "1.0",
+        "version": version,
         "target_game": target_game,
-        "format": "clean_sha256_v1",
+        "format": "clean_sha256_v2",
+        "freedos98": True,
     }
 
     games = [target_game] if target_game in (1, 2, 3) else [1, 2, 3]
+    fd98_dir = SCRIPT_DIR / "fd98_template"
+    fd98_files = ("cyl0.bin", "pbr.bin", "KERNEL.SYS", "COMMAND.COM", "HIMEMX.EXE")
+
     out_zip.parent.mkdir(parents=True, exist_ok=True)
     with zipfile.ZipFile(out_zip, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=9) as zf:
         zf.writestr("meta.json", json.dumps(meta, ensure_ascii=False, indent=2))
         zf.writestr("KRFONT16.DAT", krfont16)
+        if fd98_dir.exists():
+            for fn in fd98_files:
+                fp = fd98_dir / fn
+                if fp.exists():
+                    zf.writestr(f"fd98/{fn}", fp.read_bytes())
+            print("  FreeDOS(98) 오픈소스 부트 템플릿 포함 완료 (GPLv2, MS-DOS 파일 0B)")
         for g in games:
             htbl = _build_hash_table_for_game(g, nooch_dir)
             raw_json = json.dumps(htbl, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
             zf.writestr(f"data/n{g}_hash.json", raw_json)
-            print(f"  Nooch {g} 해시 테이블 생성 완료: {len(raw_json):,}B (원문 0B, DOS 파일 0B)")
+            print(f"  Nooch {g} 해시 테이블 생성 완료: {len(raw_json):,}B (원문 0B, MS-DOS 파일 0B)")
 
     sz = out_zip.stat().st_size
     print(f"  [완료] {out_zip} ({sz:,} bytes / {sz / 1048576:.2f} MB)")
@@ -153,10 +166,15 @@ if __name__ == "__main__":
     import argparse
     ap = argparse.ArgumentParser()
     ap.add_argument("--game", type=int, choices=[1, 2, 3], default=None, help="특정 게임 전용 번들 빌드 (미지정 시 1·2·3 각각 생성)")
+    ap.add_argument("--version", type=str, default=None, help="번들 버전 문자열 (예: 1.1, 1.09)")
     args = ap.parse_args()
-    font_bmp = Path(r"D:\Nooch\한글패치_결과\anex86.bmp")
+    font_bmp = (
+        Path(r"D:\Project\Nooch\한글패치_결과\anex86.bmp")
+        if Path(r"D:\Project\Nooch\한글패치_결과\anex86.bmp").exists()
+        else Path(r"D:\Nooch\한글패치_결과\anex86.bmp")
+    )
     if args.game:
-        build_bundle(font_bmp, SCRIPT_DIR / f"patch_bundle_n{args.game}.zip", target_game=args.game)
+        build_bundle(font_bmp, SCRIPT_DIR / f"patch_bundle_n{args.game}.zip", target_game=args.game, version=args.version)
     else:
         for g in (1, 2, 3):
-            build_bundle(font_bmp, SCRIPT_DIR / f"patch_bundle_n{g}.zip", target_game=g)
+            build_bundle(font_bmp, SCRIPT_DIR / f"patch_bundle_n{g}.zip", target_game=g, version=args.version)

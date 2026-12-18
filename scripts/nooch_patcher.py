@@ -42,7 +42,11 @@ import nooch_extra_translations
 import pc98_korean
 
 DEFAULT_PROTAG_KR = "우메치요"  # 원문 梅千代 발음
-DEFAULT_FONT_BMP = Path(r"D:\Nooch\한글패치_결과\anex86.bmp")
+DEFAULT_FONT_BMP = (
+    Path(r"D:\Project\Nooch\한글패치_결과\anex86.bmp")
+    if Path(r"D:\Project\Nooch\한글패치_결과\anex86.bmp").exists()
+    else Path(r"D:\Nooch\한글패치_결과\anex86.bmp")
+)
 
 
 def _load_krfont16_bytes() -> bytes:
@@ -77,7 +81,9 @@ SINGLE_KANJI_FALLBACK = {
     "火": "불", "木": "나무", "石": "돌", "道": "길", "橋": "다리", "車": "차",
     "船": "배", "家": "집", "店": "가게", "街": "거리", "森": "숲", "山": "산",
     "海": "바다", "空": "하늘", "夜": "밤", "朝": "아침", "昼": "낮", "穴": "구멍",
-    "絵": "그림", "皿": "접시", "薬": "약", "銃": "총", "剣": "검", "金": "돈",
+    "皿": "접시", "薬": "약", "銃": "총", "剣": "검", "金": "돈",
+    "舌": "혀", "肩": "어깨", "魚": "물고기", "毛": "털", "草": "풀",
+    "月": "달", "舟": "배", "者": "녀석",
 }
 
 
@@ -162,13 +168,39 @@ def load_translation_maps(
     return sec_maps, global_map
 
 
-def read_hdi_all_files(hdi_path: Path) -> tuple[build_hdi.Template, list[dict]]:
-    tpl = build_hdi.Template(str(hdi_path))
+def read_hdi_all_files(hdi_path: Path):
     d = hdi_path.read_bytes()
-    img = d[tpl.hs :]
-    _, walk = build_hdi.read_fat_volume(img, tpl.cylbytes)
-    items = list(walk())
-    return tpl, items
+    try:
+        tpl = build_hdi.Template(str(hdi_path))
+        img = d[tpl.hs :]
+        _, walk = build_hdi.read_fat_volume(img, tpl.cylbytes)
+        items = list(walk())
+        return tpl, items
+    except Exception:
+        hs = struct.unpack_from("<I", d, 8)[0]
+        ss, sp, hd = struct.unpack_from("<3I", d, 16)
+        cylbytes = ss * sp * hd
+        poff = None
+        pt_rel_used, pt_idx_used, sc_used = None, 0, 1
+        for pt_rel in ([ss, 512] if ss != 512 else [ss]):
+            pt_off = hs + pt_rel
+            for i in range(16):
+                e = d[pt_off + i * 32 : pt_off + (i + 1) * 32]
+                if len(e) < 32 or e[0] == 0:
+                    continue
+                if (e[0] & 0x7F) in (0x01, 0x04, 0x06, 0x10, 0x11, 0x20, 0x21, 0x22, 0x31):
+                    sc = struct.unpack_from("<H", e, 10)[0]
+                    cand = hs + (sc * hd + e[9]) * sp * ss + e[8] * ss
+                    if cand + 64 <= len(d) and d[cand] in (0xEB, 0xE9):
+                        poff, pt_rel_used, pt_idx_used, sc_used = cand, pt_rel, i, sc
+                        break
+            if poff is not None:
+                break
+        if poff is None:
+            poff = hs + cylbytes
+        tpl = build_hdi.UniversalTemplate.from_disk_image(d, hs, ss, sp, hd, poff, pt_rel_used, pt_idx_used, sc_used)
+        _, walk = build_hdi.read_fat_volume(d, poff)
+        return tpl, list(walk())
 
 
 def rebuild_hdi_with_replacements(
@@ -286,8 +318,11 @@ def _split_and_patch_text_stream(
             candidates[k] = v
     # 독립 줄(메뉴 항목 등)로 등장하는 1글자 한자 폴백 보강
     for k, v in SINGLE_KANJI_FALLBACK.items():
-        if k not in candidates and (f"\n{k}\n" in decoded_str or f"\r\n{k}\r\n" in decoded_str):
-            candidates[f"\n{k}\n"] = f"\n{v}\n"
+        if k not in candidates:
+            if f"\r\n{k}\r\n" in decoded_str:
+                candidates[f"\r\n{k}\r\n"] = f"\r\n{v}\r\n"
+            if f"\n{k}\n" in decoded_str:
+                candidates[f"\n{k}\n"] = f"\n{v}\n"
 
     if not candidates:
         return _encode_cmd_segment(decoded_str, esc4_mode=esc4_mode), 0, 0
@@ -330,15 +365,50 @@ def _split_and_patch_text_stream(
                         kr_norm = kr_norm.replace("★★", "＊")
                     elif var_placeholder == "★★" and "＊" in kr_norm and "＊" not in jp:
                         kr_norm = kr_norm.replace("＊", "★★")
-                    out.extend(
-                        pc98_korean.encode_pc98_korean(
-                            kr_norm,
-                            var_token=var_token,
-                            var_placeholder=var_placeholder,
-                            keep_ascii=False,
+                    # 연속된 1글자 메뉴 항목("\nX\n" / "\r\nX\r\n")은 뒤쪽 개행을 소비하지 않아야 다음 줄도 매칭됨
+                    if len(jp) >= 5 and jp.startswith("\r\n") and jp.endswith("\r\n") and kr_norm.startswith("\r\n") and kr_norm.endswith("\r\n"):
+                        out.extend(
+                            pc98_korean.encode_pc98_korean(
+                                kr_norm[:-2],
+                                var_token=var_token,
+                                var_placeholder=var_placeholder,
+                                keep_ascii=False,
+                            )
                         )
-                    )
-                    i += len(jp)
+                        i += len(jp) - 2
+                    elif len(jp) >= 3 and jp.startswith("\n") and jp.endswith("\n") and kr_norm.startswith("\n") and kr_norm.endswith("\n"):
+                        out.extend(
+                            pc98_korean.encode_pc98_korean(
+                                kr_norm[:-1],
+                                var_token=var_token,
+                                var_placeholder=var_placeholder,
+                                keep_ascii=False,
+                            )
+                        )
+                        i += len(jp) - 1
+                    elif len(jp) >= 3 and jp.startswith("{") and jp.endswith("}") and kr_norm.startswith("{") and kr_norm.endswith("}"):
+                        # Nooch 2 조건 블록 내 {山} 등 ASCII 중괄호 제어문자 원형 보존
+                        out.extend(
+                            b"{"
+                            + pc98_korean.encode_pc98_korean(
+                                kr_norm[1:-1],
+                                var_token=var_token,
+                                var_placeholder=var_placeholder,
+                                keep_ascii=False,
+                            )
+                            + b"}"
+                        )
+                        i += len(jp)
+                    else:
+                        out.extend(
+                            pc98_korean.encode_pc98_korean(
+                                kr_norm,
+                                var_token=var_token,
+                                var_placeholder=var_placeholder,
+                                keep_ascii=False,
+                            )
+                        )
+                        i += len(jp)
                     patched += 1
                     matched = True
                     break
@@ -639,8 +709,10 @@ NOOCH2_EXE_PATCHES: list[tuple[int, int, str]] = [
     (0x24272, 10, "마우스속도"),
     (0x2427D, 12, "음원 스위치"),
     (0x2428A, 12, "디스플레이"),
+    (0x24297, 6, "테두리"),
     (0x2429E, 4, "종료"),
     (0x242A3, 4, "빠름"),
+    (0x242A8, 4, "보통"),
     (0x242AD, 4, "느림"),
     (0x242B2, 16, "그대로 두기"),
     (0x242C3, 50, "으음， 궁금하니까 조금만 더 해볼까"),
@@ -686,11 +758,16 @@ NOOCH3_EXE_PATCHES: list[tuple[int, int, str]] = [
     (0x17FE3, 28, "　　　디스크가 다릅니다！！"),
     (0x18000, 32, "　디스크 빈 공간이 부족합니다"),
     (0x18021, 24, "　　세이브를 중단합니다"),
+    (0x18047, 4, "전문"),
+    (0x1804E, 4, "선택"),
+    (0x18342, 2, "제"),
+    (0x18346, 2, "장"),
     (0x183DC, 42, "☆☆☆☆☆☆☆　이전 페이지　☆☆☆☆☆☆"),
     (0x18407, 42, "☆☆☆☆☆☆☆　다음 페이지　☆☆☆☆☆☆"),
     (0x18440, 14, "메시지 속도"),
     (0x18461, 14, "메뉴로 복귀"),
     (0x18470, 8, "▲　빠름"),
+    (0x18480, 4, "보통"),
     (0x18485, 8, "▼　느림"),
     (0x1848E, 14, "계속 진행하기"),
     (0x1849D, 14, "아날로그１６색"),
@@ -707,6 +784,7 @@ NOOCH3_EXE_PATCHES: list[tuple[int, int, str]] = [
     (0x18765, 12, "창 배경"),
     (0x18772, 14, "메뉴로 복귀"),
     (0x18781, 8, "▲　빠름"),
+    (0x18793, 4, "보통"),
     (0x18798, 8, "▼　느림"),
     (0x187A1, 14, "계속 진행하기"),
     (0x187B0, 14, "５０％　메쉬"),
@@ -828,7 +906,7 @@ def patch_nooch2(
 
     seen_keys = sorted(
         k for k in file_map
-        if k.startswith("NOOCH2\\SEEN") and k.endswith(".TXT") and "\\ORIG\\" not in k and not k.endswith("SEEN200.TXT")
+        if k.startswith("NOOCH2\\SEEN") and k.endswith(".TXT") and "\\ORIG\\" not in k
     )
     for key in seen_keys:
         fname = key.split("\\")[-1]
@@ -839,6 +917,29 @@ def patch_nooch2(
         hdr = raw[:i0]
         body_raw = raw[i0:]
         has_nul = body_raw.endswith(b"\x00")
+        if fname == "SEEN200.TXT":
+            # SEEN200.TXT는 전반부/끝부분에 NEC 반각 CGROM 스태프롤(0x85xx/0x8640)이 있으므로
+            # (MLPURURU.OOO1*) ~ To Be Continued(\x85\x73) 사이의 에필로그 대사 구간만 정밀 패치
+            m_epi = body_raw.find(b"(MLPURURU.OOO1*)")
+            m_end = body_raw.find(b"\x85\x73(w010)", m_epi if m_epi >= 0 else 0)
+            if m_epi >= 0 and m_end > m_epi:
+                epi_start = m_epi + len(b"(MLPURURU.OOO1*)")
+                epi_str = decode_n2_body(body_raw[epi_start:m_end], words2)
+                epi_patched, patched, _ = _split_and_patch_text_stream(
+                    epi_str,
+                    sec_maps.get(fname, {}),
+                    global_map,
+                    var_placeholder="＊",
+                    var_token=b"\x81\x96",
+                    esc4_mode=True,
+                )
+                new_body = body_raw[:epi_start] + epi_patched + body_raw[m_end:]
+                if len(new_body) > 62000:
+                    raise RuntimeError(f"Nooch 2 {fname} 크기 초과 위험: {len(new_body)}B")
+                max_body = max(max_body, len(new_body))
+                replacements[key] = hdr + new_body
+                total_patched += patched
+            continue
         decoded_str = decode_n2_body(body_raw, words2)
 
         new_body, patched, _ = _split_and_patch_text_stream(
@@ -1125,7 +1226,12 @@ def patch_n3_block(
                     j += 1
             inner = blk[i + 2 : j]
             jp = decode_n3_text(inner, tm_words)
-            kr = sec_map.get(jp) or global_map.get(jp)
+            kr = (
+                sec_map.get(jp)
+                or global_map.get(jp)
+                or SINGLE_KANJI_FALLBACK.get(jp)
+                or SINGLE_KANJI_FALLBACK.get(jp.strip())
+            )
             if kr is not None and kr != jp:
                 out += b"\xff(" + encode_n3_korean(kr) + b")"
                 patched += 1
@@ -1199,7 +1305,12 @@ def patch_nooch3(
                 new_menus.append(m_raw)
                 continue
             m_jp = decode_n3_text(m_raw, tm_words)
-            m_kr = smap.get(m_jp) or global_map.get(m_jp) or SINGLE_KANJI_FALLBACK.get(m_jp)
+            m_kr = (
+                smap.get(m_jp)
+                or global_map.get(m_jp)
+                or SINGLE_KANJI_FALLBACK.get(m_jp)
+                or SINGLE_KANJI_FALLBACK.get(m_jp.strip())
+            )
             if m_kr and m_kr != m_jp:
                 m_enc = encode_n3_korean(m_kr)[:40]
                 new_menus.append(m_enc)
@@ -1301,19 +1412,25 @@ def package_fonts_and_readme(out_dir: Path, sample_dir: Path) -> None:
                 print(f"  [경고] 폰트 복사 실패 ({member}): {e}", file=sys.stderr)
 
     readme = """================================================================
-  Nooch 1 / 2 / 3 (PC-98) 한국어 패치 HDI 사용법 (v1.0 Fontless)
+  Nooch 1 / 2 / 3 (PC-98) 한국어 패치 HDI 사용법 (v1.1 Fontless)
 ================================================================
 
 ■ 포함 파일
   - Nooch 1 (한글패치).hdi  : Nooch 1 한국어 패치 부팅 HDI (폰트리스)
   - Nooch 2 (한글패치).hdi  : Nooch 2 한국어 패치 부팅 HDI (폰트리스)
   - Nooch 3 (한글패치).hdi  : Nooch 3 한국어 패치 부팅 HDI (폰트리스)
-  - Nooch1/2/3_한글패처_v1.0.exe : 원본 .hdi/.fdi용 개별 한글패처
+  - Nooch1/2/3_한글패처_v1.1.exe : 원본 .hdi/.fdi용 개별 한글패처
+  - Nooch1/2/3_공략집.md    : 전체 씬 선택 순서 및 퍼즐 완전 공략집
 
 ■ 실행 방법 (Neko Project II / NP21/W / Anex86 공통 — 폰트 설정 불필요!)
   1) 에뮬레이터의 별도 한글 폰트(anex86.bmp) 설정 없이 기본 ROM 폰트 상태로 둡니다.
   2) [Harddisk] -> [SASI #1] / [IDE #0] (Anex86은 HDD1)에 한글패치 `.hdi`를 장착합니다.
   3) 리셋(또는 Start)하면 즉시 한글로 게임이 실행됩니다.
+
+■ v1.1 수정 내역
+  - Nooch 1/2/3 전수 검수로 확인된 미번역 가나/한자·깨진 1글자 메뉴 항목 전량 수정
+  - Nooch 2 엔딩(SEEN200) 포스트-크레딧 에필로그 한글화 적용 및 SEEN083 비정상 바이트 제거
+  - Nooch 3 좌/우 선택지, 1글자 메뉴(배/달/하늘/돌), 벽화 해독(문장 전체) 및 잔여 가나 수정
 
 ■ 주요 특징
   - 폰트리스(Fontless) PC-98 GAIJI 내장 엔진(KRFONT16.DAT) 적용: 외부 폰트 불필요
