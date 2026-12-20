@@ -1128,8 +1128,31 @@ def encode_n3_korean(kr: str) -> bytes:
     return pc98_korean.encode_pc98_korean(kr, var_token=b"\x7c", var_placeholder="★★", keep_ascii=False)
 
 
+def _truncate_sjis(b: bytes, max_bytes: int) -> bytes:
+    """Shift-JIS 2바이트 문자 중간이 잘리지 않도록 max_bytes 이내로 안전 절단."""
+    if len(b) <= max_bytes:
+        return b
+    out = bytearray()
+    i = 0
+    n = len(b)
+    while i < n:
+        c = b[i]
+        step = 2 if ((0x81 <= c <= 0x9F) or (0xE0 <= c <= 0xFC)) and i + 1 < n else 1
+        if len(out) + step > max_bytes:
+            break
+        out += b[i : i + step]
+        i += step
+    return bytes(out)
+
+
 def parse_n3_scene(raw: bytes) -> dict:
-    title = raw[:30]
+    # NK3.EXE 0x11ba6..0x11d21:
+    #   raw[0:6]   = u16 len1, len2, len3 (특수 스크립트 블록 3개 길이; 보통 0,0,0 — 절대 덮어쓰면 안 됨!)
+    #   raw[6:31]  = 25바이트 씬 제목 (0x6026 복사 후 0x6036=+16 위치에 강제 NUL 종료 -> 실효 최대 16B, 좌측 정렬)
+    #   raw[31]    = 씬 플래그/챕터 바이트 (0x1937)
+    #   raw[32..]  = n_verbs, verb_ids, ...
+    prefix6 = raw[:6]
+    title = raw[6:31]
     p = 32
     n_verbs = raw[p]
     p += 1
@@ -1149,7 +1172,7 @@ def parse_n3_scene(raw: bytes) -> dict:
             p += sub_cnt * 3
     n_intro = raw[p]
     p += 1
-    header = raw[30:p]
+    header = raw[31:p]
 
     intros = []
     for _ in range(n_intro):
@@ -1175,6 +1198,7 @@ def parse_n3_scene(raw: bytes) -> dict:
 
     assert p == len(raw), f"N3 parse mismatch: {p} != {len(raw)}"
     return {
+        "prefix6": prefix6,
         "title": title,
         "header": header,
         "intros": intros,
@@ -1185,6 +1209,8 @@ def parse_n3_scene(raw: bytes) -> dict:
 
 def rebuild_n3_scene(scene: dict) -> bytes:
     out = bytearray()
+    out += scene["prefix6"]
+    assert len(scene["prefix6"]) == 6 and len(scene["title"]) == 25
     out += scene["title"]
     out += scene["header"]
     for blk in scene["intros"]:
@@ -1288,14 +1314,12 @@ def patch_nooch3(
         sec_key = f"SEEN_A #{ids[sidx]:03d}"
         smap = sec_maps.get(sec_key, {})
 
-        # 1) 씬 제목 (30바이트 중앙 정렬 NUL 패딩)
-        t_jp = scene["title"].strip(b"\x00").decode("cp932", errors="replace")
+        # 1) 씬 제목 (raw[6:31] 25바이트 좌측 정렬 + 우측 NUL 패딩; NK3.EXE 0x11cfd가 +16B에 강제 NUL 종료)
+        t_jp = scene["title"].split(b"\x00")[0].decode("cp932", errors="replace")
         t_kr = smap.get(t_jp) or global_map.get(t_jp)
         if t_kr and t_kr != t_jp:
-            t_enc = encode_n3_korean(t_kr)[:28]
-            pad_l = (30 - len(t_enc)) // 2
-            pad_r = 30 - len(t_enc) - pad_l
-            scene["title"] = (b"\x00" * pad_l) + t_enc + (b"\x00" * pad_r)
+            t_enc = _truncate_sjis(encode_n3_korean(t_kr), 16)
+            scene["title"] = t_enc + (b"\x00" * (25 - len(t_enc)))
             total_patched += 1
 
         # 2) 메뉴 항목
@@ -1312,7 +1336,7 @@ def patch_nooch3(
                 or SINGLE_KANJI_FALLBACK.get(m_jp.strip())
             )
             if m_kr and m_kr != m_jp:
-                m_enc = encode_n3_korean(m_kr)[:40]
+                m_enc = _truncate_sjis(encode_n3_korean(m_kr), 40)
                 new_menus.append(m_enc)
                 total_patched += 1
             else:
@@ -1335,6 +1359,7 @@ def patch_nooch3(
         scene["events"] = new_events
 
         new_raw = rebuild_n3_scene(scene)
+        assert new_raw[:6] == raw[:6], f"N3 prefix6 corrupted at scene #{ids[sidx]}"
         max_raw_len = max(max_raw_len, len(new_raw))
         comp = lzss_compress(new_raw)
         # 자가검증: 압축 해제 결과가 원본과 100% 바이트 일치하는지 즉시 검증!

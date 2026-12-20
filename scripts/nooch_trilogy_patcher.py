@@ -924,14 +924,12 @@ def _patch_game_filemap(
             sec_key = f"SEEN_A #{ids[sidx]:03d}"
             smap = sec_maps.get(sec_key, {})
 
-            t_jp = scene["title"].strip(b"\x00").decode("cp932", errors="replace")
+            t_jp = scene["title"].split(b"\x00")[0].decode("cp932", errors="replace")
             t_h = _hfull(t_jp)
             t_kr = smap.get(t_h) or global_map.get(t_h)
             if t_kr:
-                t_enc = nooch_patcher.encode_n3_korean(t_kr)[:28]
-                pad_l = (30 - len(t_enc)) // 2
-                pad_r = 30 - len(t_enc) - pad_l
-                scene["title"] = (b"\x00" * pad_l) + t_enc + (b"\x00" * pad_r)
+                t_enc = nooch_patcher._truncate_sjis(nooch_patcher.encode_n3_korean(t_kr), 16)
+                scene["title"] = t_enc + (b"\x00" * (25 - len(t_enc)))
                 total_patched += 1
 
             new_menus = []
@@ -944,7 +942,7 @@ def _patch_game_filemap(
                 m_hs = _hfull(m_jp.strip())
                 m_kr = smap.get(m_h) or global_map.get(m_h) or smap.get(m_hs) or global_map.get(m_hs)
                 if m_kr:
-                    new_menus.append(nooch_patcher.encode_n3_korean(m_kr)[:40])
+                    new_menus.append(nooch_patcher._truncate_sjis(nooch_patcher.encode_n3_korean(m_kr), 40))
                     total_patched += 1
                 else:
                     new_menus.append(m_raw)
