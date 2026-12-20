@@ -47,16 +47,16 @@ def _detect_bundle_meta() -> tuple[int | None, str]:
                 meta_name = "meta.json" if "meta.json" in zf.namelist() else "dos_template/meta.json"
                 meta = json.loads(zf.read(meta_name).decode("utf-8"))
                 tg = meta.get("target_game")
-                ver = str(meta.get("version") or "1.1")
+                ver = str(meta.get("version") or "1.2")
                 if not ver.startswith("v"):
                     ver = "v" + ver
                 return (int(tg) if tg in (1, 2, 3) else None), ver
     except Exception:
         pass
-    return None, "v1.1"
+    return None, "v1.2"
 
 
-APP_VERSION = "v1.1"
+APP_VERSION = "v1.2"
 TARGET_GAME: int | None = None  # 지연 로드 (번들 경로 확인 후 결정)
 _META_LOADED = False
 
@@ -79,6 +79,7 @@ import build_hdi
 import gaiji_font_patch
 import hangul_name_patch
 import n1_codec
+import n2_sidebar_patch
 import nooch_extra_translations
 import nooch_patcher
 import pc98_korean
@@ -834,6 +835,10 @@ def _patch_game_filemap(
         replacements[exe_key] = exe2
         replacements[f"{pref}NAME.DAT"] = pc98_korean.encode_pc98_korean(protag_kr)
         replacements[f"{pref}KRFONT16.DAT"] = bundle.krfont16
+        sidebar_pdts = n2_sidebar_patch.patch_all_nooch2_sidebars(file_map, bundle.krfont16, pref=pref)
+        if sidebar_pdts:
+            replacements.update(sidebar_pdts)
+            log(f"  [Nooch 2] 우측 성격 파라미터 사이드바 이미지 한글화 {len(sidebar_pdts)}개 완료 (NOOCH2A~D.PDT)")
         for rel_k, fbytes in nooch_extra_translations.get_extra_hdi_files(2).items():
             sub = rel_k.split("\\", 1)[-1]
             replacements[f"{pref}{sub}"] = fbytes

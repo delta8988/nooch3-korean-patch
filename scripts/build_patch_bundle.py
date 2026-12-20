@@ -125,7 +125,7 @@ def build_bundle(
     version: str | None = None,
 ) -> Path:
     if version is None:
-        version = "1.09" if target_game == 3 else "1.1"
+        version = "1.2"
     tag = f"Nooch {target_game} 전용 v{version} (Clean SHA-256 + FreeDOS98)" if target_game else f"Nooch 1·2·3 통합 v{version} (Clean SHA-256 + FreeDOS98)"
     print(f"[클린 패치 번들 빌드 ({tag})] 출력: {out_zip}")
     krfont16 = gaiji_font_patch.build_krfont16_dat(font_bmp)

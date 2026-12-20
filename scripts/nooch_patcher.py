@@ -38,6 +38,7 @@ import build_hdi
 import gaiji_font_patch
 import hangul_name_patch
 import n1_codec
+import n2_sidebar_patch
 import nooch_extra_translations
 import pc98_korean
 
@@ -899,8 +900,12 @@ def patch_nooch2(
         replacements["NOOCH2\\NOOCH2.EXE"] = exe2
     # 기본 주인공 이름(梅千代) -> 우메치요 교체 (NAME.DAT)
     replacements["NOOCH2\\NAME.DAT"] = pc98_korean.encode_pc98_korean(DEFAULT_PROTAG_KR)
-    replacements["NOOCH2\\KRFONT16.DAT"] = _load_krfont16_bytes()
-    print(f"  Nooch 2 기본 주인공 이름 -> '{DEFAULT_PROTAG_KR}' & KRFONT16.DAT(76,832B) 탑재")
+    krfont16_bytes = _load_krfont16_bytes()
+    replacements["NOOCH2\\KRFONT16.DAT"] = krfont16_bytes
+    # 우측 성격 파라미터 사이드바(NOOCH2A~D.PDT) 한글 이미지 패치
+    sidebar_pdts = n2_sidebar_patch.patch_all_nooch2_sidebars(file_map, krfont16_bytes, pref="NOOCH2\\")
+    replacements.update(sidebar_pdts)
+    print(f"  Nooch 2 기본 주인공 이름 -> '{DEFAULT_PROTAG_KR}', KRFONT16.DAT(76,832B), 한글 사이드바 PDT {len(sidebar_pdts)}개 패치 완료")
     total_patched = 0
     max_body = 0
 
